@@ -7,12 +7,15 @@ import { requireAdmin } from "@/lib/auth";
 import { getSelection } from "@/lib/context";
 import { monthLabel } from "@/lib/dates";
 import { createClient } from "@/lib/supabase/server";
+import { googleConfig, refreshAccessToken } from "@/lib/integrations/google-oauth";
+import { getRefreshToken } from "@/lib/integrations/service";
+import { listSites, type Site } from "@/lib/integrations/search-console";
 import {
-  attachService, deleteTemplate, detachService, generateTasks, inviteUser, reprocessEvent, saveClient, saveOverride, saveService, saveTemplate, updateUser,
+  attachService, deleteTemplate, detachService, generateTasks, inviteUser, disconnectSearchConsole, reprocessEvent, saveClient, saveOverride, saveService, saveTemplate, selectSearchConsoleProperty, updateUser,
 } from "./actions";
 
 export const metadata: Metadata = { title: "Admin" };
-const TABS = [["users", "Users"], ["clients", "Clients"], ["services", "Services"], ["templates", "Templates"], ["events", "Inbound events"]] as const;
+const TABS = [["users", "Users"], ["clients", "Clients"], ["services", "Services"], ["templates", "Templates"], ["integrations", "Integrations"], ["events", "Inbound events"]] as const;
 const SOURCES = ["none", "search_console", "instagram", "meta_ads", "google_ads"] as const;
 
 type Profile = { id: string; name: string; role: "admin" | "member"; active: boolean };
@@ -21,6 +24,7 @@ type Tpl = { id: string; service_id: string; title: string; monthly_target: numb
 type Client = { id: string; name: string; external_ref: string | null; active: boolean };
 type Link_ = { client_id: string; service_id: string; start_month: string; end_month: string | null };
 type Evt = { id: string; source: string; external_id: string; payload: unknown; processed_at: string | null; error: string | null; created_at: string };
+type Integ = { client_id: string; provider: string; external_account_id: string | null; status: string; last_synced_at: string | null };
 type Ovr = { client_id: string; template_id: string; target: number };
 
 export default async function AdminPage({ searchParams }: PageProps<"/admin">) {
@@ -35,6 +39,26 @@ export default async function AdminPage({ searchParams }: PageProps<"/admin">) {
   const events = tab === "events"
     ? must(await supabase.from("inbound_events").select("id, source, external_id, payload, processed_at, error, created_at").order("created_at", { ascending: false }).limit(100).returns<Evt[]>())
     : [];
+  const integrations = tab === "integrations"
+    ? must(await supabase.from("integrations").select("client_id, provider, external_account_id, status, last_synced_at").returns<Integ[]>())
+    : [];
+  // Properties to choose from, only for connections that still need one.
+  const siteChoices = new Map<string, Site[] | string>();
+  for (const i of integrations.filter((x) => x.provider === "search_console" && x.status === "connected" && !x.external_account_id)) {
+    try {
+      const found = await getRefreshToken(i.client_id, "search_console");
+      if (found) siteChoices.set(i.client_id, await listSites(await refreshAccessToken(googleConfig(), found.refreshToken)));
+    } catch (e) {
+      siteChoices.set(i.client_id, e instanceof Error ? e.message : "Could not list properties.");
+    }
+  }
+  const notice = (k: string) => (Array.isArray(params[k]) ? params[k]![0] : params[k]) as string | undefined;
+  const INTEGRATION_MESSAGES: Record<string, string> = {
+    config: "Google is not configured on the server yet (see docs/integrations/search-console.md).",
+    denied: "Google access was not granted.", expired: "The sign-in attempt expired. Start again.",
+    state: "That sign-in attempt could not be verified. Start again.", failed: "Connecting failed. Check the Google settings and try again.",
+    no_refresh: "Google returned no refresh token. Remove CYZOR from your Google account's third-party access list, then connect again.",
+  };
   const [users, services, templates, clients, links, overrides] = await Promise.all([
     supabase.from("profiles").select("id, name, role, active").order("name").returns<Profile[]>().then(must),
     supabase.from("services").select("id, key, name, recurring, metric_source").order("name").returns<Svc[]>().then(must),
@@ -182,6 +206,55 @@ export default async function AdminPage({ searchParams }: PageProps<"/admin">) {
             <ServiceForm />
           </Card>
           <ul className="space-y-3">{services.map((s) => <li key={s.id}><Card><ServiceForm s={s} /></Card></li>)}</ul>
+        </>
+      )}
+
+      {tab === "integrations" && (
+        <>
+          {notice("integration_ok") && <p role="status" className="mb-4 text-sm text-success">Connected. Now choose the Search Console property.</p>}
+          {notice("integration_error") && <p role="alert" className="mb-4 text-sm text-danger">Error: {INTEGRATION_MESSAGES[notice("integration_error")!] ?? "Connecting failed."}</p>}
+          <p className="mb-4 text-sm text-muted">Search Console is read-only. Connect with a Google account that can open the client&apos;s property. Values you enter by hand are never overwritten by a sync.</p>
+          {clients.filter((c) => c.active).length === 0 ? <EmptyState title="No active clients" /> : (
+            <ul className="space-y-3">
+              {clients.filter((c) => c.active).map((c) => {
+                const i = integrations.find((x) => x.client_id === c.id && x.provider === "search_console");
+                const choices = siteChoices.get(c.id);
+                const connected = i && i.status !== "disconnected";
+                return (
+                  <li key={c.id}>
+                    <Card>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-medium">{c.name}: Search Console</p>
+                        <span className={`rounded-full border px-3 py-1 text-xs ${i?.status === "connected" ? "border-success text-success" : i?.status === "error" ? "border-danger text-danger" : "border-line text-muted"}`}>
+                          {i?.status === "connected" ? "Connected" : i?.status === "error" ? "Needs reconnecting" : "Not connected"}
+                        </span>
+                      </div>
+                      {i?.external_account_id && <p className="mt-2 text-sm">Property: {i.external_account_id}</p>}
+                      {i?.last_synced_at && <p className="mt-1 text-xs text-muted">Last synced {new Date(i.last_synced_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST</p>}
+                      {i?.status === "error" && <p className="mt-2 text-sm text-danger">Error: Google no longer accepts the saved access. Connect again.</p>}
+                      {typeof choices === "string" && <p className="mt-2 text-sm text-danger">Error: {choices}</p>}
+                      {Array.isArray(choices) && (choices.length === 0 ? (
+                        <p className="mt-2 text-sm text-warning">The connected Google account has no Search Console properties it can read.</p>
+                      ) : (
+                        <ActionForm action={selectSearchConsoleProperty} className="mt-3 flex flex-wrap items-end gap-2">
+                          <input type="hidden" name="client_id" value={c.id} />
+                          <label className="text-sm">Property<select name="site_url" className={`${inputCls} mt-1 block`}>{choices.map((s) => <option key={s.siteUrl} value={s.siteUrl}>{s.siteUrl}</option>)}</select></label>
+                          <Button type="submit">Save property</Button>
+                        </ActionForm>
+                      ))}
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <a href={`/api/integrations/google/start?client=${c.id}`} className="inline-flex min-h-10 items-center rounded-control border border-line px-4 text-sm hover:bg-surface">{connected ? "Reconnect Search Console" : "Connect Search Console"}</a>
+                        {connected && (
+                          <ActionForm action={disconnectSearchConsole}><input type="hidden" name="client_id" value={c.id} /><Button type="submit" variant="outline">Disconnect</Button></ActionForm>
+                        )}
+                      </div>
+                    </Card>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <p className="mt-4 text-xs text-muted">Instagram, Meta Ads and Google Ads connections are not built yet.</p>
         </>
       )}
 

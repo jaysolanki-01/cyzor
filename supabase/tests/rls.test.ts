@@ -558,3 +558,35 @@ describe('PAPR handoff', () => {
     expect(await counts()).toEqual(before)
   })
 })
+
+describe('synced metrics', () => {
+  let sc: string
+  const sync = async (rows: { key: string; value: number }[]) =>
+    (await q(`select upsert_synced_metrics($1, '2027-05-01', 'search_console', $2::jsonb) r`, [sc, JSON.stringify(rows)])).rows[0].r
+  const val = async (key: string) =>
+    (await q(`select value::float, origin, fetched_at from metrics where client_id=$1 and month='2027-05-01' and source='search_console' and key=$2`, [sc, key])).rows[0]
+  beforeAll(async () => { sc = (await q(`insert into clients (name) values ('Sync Client') returning id`)).rows[0].id })
+
+  it('inserts synced values as api origin with a fetch time', async () => {
+    const r = await sync([{ key: 'clicks', value: 100 }, { key: 'impressions', value: 2000 }])
+    expect(r).toEqual({ written: 2, kept_manual: [] })
+    expect(await val('clicks')).toMatchObject({ value: 100, origin: 'api' })
+    expect((await val('clicks')).fetched_at).not.toBeNull()
+  })
+  it('updates earlier synced values', async () => {
+    await sync([{ key: 'clicks', value: 120 }])
+    expect((await val('clicks')).value).toBe(120)
+  })
+  it('never overwrites a manual value and reports the difference', async () => {
+    await q(`insert into metrics (client_id, month, source, key, value, origin) values ($1,'2027-05-01','search_console','ctr',4.5,'manual')`, [sc])
+    const r = await sync([{ key: 'ctr', value: 3.1 }, { key: 'clicks', value: 130 }])
+    expect(r).toEqual({ written: 1, kept_manual: [{ key: 'ctr', manual: 4.5, synced: 3.1 }] })
+    expect(await val('ctr')).toMatchObject({ value: 4.5, origin: 'manual' })
+    expect((await val('clicks')).value).toBe(130)
+  })
+  it('is callable only by the service role', async () => {
+    await as(ids.admin, async () => {
+      expect((await denied(`select upsert_synced_metrics($1, '2027-05-01', 'search_console', '[]'::jsonb)`, [sc])).code).toBe('42501')
+    })
+  })
+})

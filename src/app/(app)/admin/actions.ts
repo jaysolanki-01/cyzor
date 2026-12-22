@@ -4,6 +4,10 @@ import { z } from "zod";
 import { done, dbError, fail, parseForm, type ActionState } from "@/lib/actions";
 import { requireAdmin } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { disconnect, getRefreshToken, setProperty } from "@/lib/integrations/service";
+import { googleConfig, refreshAccessToken } from "@/lib/integrations/google-oauth";
+import { listSites } from "@/lib/integrations/search-console";
+import { ProviderError } from "@/lib/integrations/types";
 import { createClient } from "@/lib/supabase/server";
 
 const uuid = z.uuid();
@@ -146,4 +150,34 @@ export async function reprocessEvent(_p: ActionState, form: FormData): Promise<A
   const r = data as { services_added: string[]; unknown_services: string[]; tasks_created: number };
   const left = r.unknown_services.length ? ` Still unknown: ${r.unknown_services.join(", ")}.` : "";
   return done(`Reprocessed. Added ${r.services_added.length} service(s), ${r.tasks_created} new task(s).${left}`);
+}
+
+// ---- Integrations ----
+/** The property must be one the connected Google account can actually read; it is re-checked here. */
+export async function selectSearchConsoleProperty(_p: ActionState, form: FormData): Promise<ActionState> {
+  await requireAdmin();
+  const p = parseForm(z.object({ client_id: uuid, site_url: z.string().min(1).max(500) }), form);
+  if ("error" in p) return fail(p.error);
+  try {
+    const found = await getRefreshToken(p.data.client_id, "search_console");
+    if (!found) return fail("Connect Search Console first.");
+    const sites = await listSites(await refreshAccessToken(googleConfig(), found.refreshToken));
+    if (!sites.some((s) => s.siteUrl === p.data.site_url)) return fail("That property is not available to the connected Google account.");
+    await setProperty(p.data.client_id, "search_console", p.data.site_url);
+    return done("Property saved.");
+  } catch (e) {
+    return fail(e instanceof ProviderError || (e instanceof Error && e.name === "ReauthRequiredError") ? e.message : "Could not reach Google. Try again.");
+  }
+}
+
+export async function disconnectSearchConsole(_p: ActionState, form: FormData): Promise<ActionState> {
+  await requireAdmin();
+  const p = parseForm(z.object({ client_id: uuid }), form);
+  if ("error" in p) return fail(p.error);
+  try {
+    await disconnect(p.data.client_id, "search_console");
+  } catch {
+    return fail("Could not disconnect. Try again.");
+  }
+  return done("Disconnected. Metrics already saved stay.");
 }

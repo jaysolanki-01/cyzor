@@ -8,7 +8,7 @@ import { addMonths, monthLabel, monthStart } from "@/lib/dates";
 import { SOURCES, formatNumber } from "@/lib/report";
 import { loadReport } from "@/lib/report-data";
 import { createClient } from "@/lib/supabase/server";
-import { saveMetrics } from "./actions";
+import { saveMetrics, syncNow } from "./actions";
 
 export const metadata: Metadata = { title: "Results" };
 type M = { source: keyof typeof SOURCES; key: string; month: string; value: number | string; origin: "manual" | "api" };
@@ -22,6 +22,8 @@ export default async function ResultsPage({ searchParams }: PageProps<"/results"
   const { data, error } = await supabase.from("metrics").select("source, key, month, value, origin")
     .eq("client_id", sel.client.id).in("month", [monthStart(sel.month), monthStart(addMonths(sel.month, -1))]).returns<M[]>();
   if (error) throw new Error(error.message);
+  const { data: integ } = await supabase.from("integrations").select("provider, external_account_id, status, last_synced_at")
+    .eq("client_id", sel.client.id).returns<{ provider: string; external_account_id: string | null; status: string; last_synced_at: string | null }[]>();
   const find = (source: string, key: string, month: string) => data.find((m) => m.source === source && m.key === key && m.month.slice(0, 7) === month);
   const prev = addMonths(sel.month, -1);
 
@@ -31,6 +33,25 @@ export default async function ResultsPage({ searchParams }: PageProps<"/results"
       {sources.length === 0 ? (
         <EmptyState title="No results sources for this client" hint="Results appear for clients with SEO, social media, Meta Ads or Google Ads services this month." />
       ) : (
+        <>
+        {sources.filter((src) => src === "search_console").map((src) => {
+          const i = integ?.find((x) => x.provider === src);
+          const ready = i?.status === "connected" && !!i.external_account_id;
+          return (
+            <Card key={src} className="mb-6">
+              <h2 className="mb-2 text-lg">Sync {SOURCES[src].label}</h2>
+              {ready ? (
+                <ActionForm action={syncNow} className="flex flex-wrap items-center gap-3">
+                  <input type="hidden" name="client_id" value={sel.client!.id} /><input type="hidden" name="month" value={sel.month} /><input type="hidden" name="source" value={src} />
+                  <Button type="submit">Sync now</Button>
+                  <span className="text-xs text-muted">{i?.last_synced_at ? `Last synced ${new Date(i.last_synced_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST` : "Never synced"}</span>
+                </ActionForm>
+              ) : (
+                <p className="text-sm text-muted">{i?.status === "error" ? "Access expired. An admin reconnects it in Admin > Integrations." : "Not connected. Enter values by hand, or connect in Admin > Integrations."}</p>
+              )}
+            </Card>
+          );
+        })}
         <ActionForm action={saveMetrics} className="space-y-6">
           <input type="hidden" name="client_id" value={sel.client.id} />
           <input type="hidden" name="month" value={sel.month} />
@@ -58,6 +79,7 @@ export default async function ResultsPage({ searchParams }: PageProps<"/results"
           <Button type="submit">Save results</Button>
           <p className="text-xs text-muted">Leave a field blank for no data. Values you enter by hand are never overwritten by a later sync.</p>
         </ActionForm>
+        </>
       )}
     </>
   );

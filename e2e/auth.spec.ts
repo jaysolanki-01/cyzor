@@ -40,3 +40,10 @@ test("report PDF endpoint is not reachable signed out", async ({ request }) => {
   const res = await request.get("/api/reports/pdf?mode=draft", { maxRedirects: 0 });
   expect([302, 307, 401]).toContain(res.status());
 });
+
+test("Google connect endpoints require sign-in", async ({ request }) => {
+  for (const path of ["/api/integrations/google/start?client=x", "/api/integrations/google/callback?code=x"]) {
+    const res = await request.get(path, { maxRedirects: 0 });
+    expect([302, 307, 401, 403]).toContain(res.status());
+  }
+});
