@@ -1,0 +1,30 @@
+import { expect, test } from "@playwright/test";
+
+test("signed-out visitors are sent to the login page from every app route", async ({ page }) => {
+  for (const path of ["/dashboard", "/tasks", "/time", "/approvals", "/results", "/report", "/admin"]) {
+    await page.goto(path);
+    await expect(page).toHaveURL(/\/login$/);
+  }
+});
+
+test("login page shows invite-only form and works on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 700 });
+  await page.goto("/login");
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByText("Access is by invitation")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send sign-in link" })).toBeVisible();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(overflow).toBe(false);
+});
+
+test("rejects an invalid email", async ({ page }) => {
+  await page.goto("/login");
+  await page.getByLabel("Work email").fill("not-an-email");
+  await page.getByRole("button", { name: "Send sign-in link" }).click();
+  await expect(page.getByText("Error: Enter a valid email address.")).toBeVisible();
+});
+
+test("webhook and cron paths are not behind the login redirect", async ({ request }) => {
+  const res = await request.get("/api/cron/none", { maxRedirects: 0 });
+  expect(res.status()).toBe(404);
+});

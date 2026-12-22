@@ -1,0 +1,370 @@
+import { Client } from 'pg'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+const url = process.env.TEST_DATABASE_URL ?? 'postgres://postgres@localhost:54329/cyzor_test'
+const db = new Client({ connectionString: url })
+
+const ids = {
+  admin: '00000000-0000-0000-0000-0000000000a1',
+  alice: '00000000-0000-0000-0000-0000000000b1',
+  bob: '00000000-0000-0000-0000-0000000000b2',
+  gone: '00000000-0000-0000-0000-0000000000b3', // inactive member
+}
+let clientId: string
+let templateId: string
+let serviceId: string
+let aliceTask: string
+let bobTask: string
+
+/** Run SQL as a signed-in user (authenticated role) or anon, inside a rolled-back transaction. */
+async function as<T>(user: string | null, fn: () => Promise<T>): Promise<T> {
+  await db.query('begin')
+  try {
+    await db.query(user ? 'set local role authenticated' : 'set local role anon')
+    if (user) await db.query(`select set_config('request.jwt.claim.sub', $1, true)`, [user])
+    return await fn()
+  } finally {
+    await db.query('rollback')
+  }
+}
+const q = (sql: string, params: unknown[] = []) => db.query(sql, params)
+/** Statement that must fail inside a savepoint so the surrounding transaction keeps working. */
+async function denied(sql: string, params: unknown[] = []) {
+  await db.query('savepoint s')
+  try {
+    await db.query(sql, params)
+  } catch (e) {
+    await db.query('rollback to savepoint s')
+    return e as Error & { code?: string }
+  }
+  throw new Error(`Expected failure but succeeded: ${sql}`)
+}
+
+beforeAll(async () => {
+  await db.connect()
+  for (const [email, id] of [
+    ['admin@example.test', ids.admin], ['alice@example.test', ids.alice],
+    ['bob@example.test', ids.bob], ['gone@example.test', ids.gone],
+  ]) {
+    await q(`insert into auth.users (id, email) values ($1, $2)`, [id, email])
+  }
+  await q(`update profiles set role = 'admin' where id = $1`, [ids.admin])
+  await q(`update profiles set active = false where id = $1`, [ids.gone])
+  clientId = (await q(`insert into clients (name, external_ref) values ('Test Client', 'tc-1') returning id`)).rows[0].id
+  const svc = (await q(`select id from services where key = 'social'`)).rows[0].id
+  serviceId = svc
+  templateId = (await q(`select id from task_templates where service_id = $1 order by sort_order limit 1`, [svc])).rows[0].id
+  const mk = async (assignee: string, title: string) =>
+    (await q(
+      `insert into tasks (client_id, service_id, template_id, month, title, assignee_id, source, target, status)
+       values ($1,$2,$3,'2027-01-01',$4,$5,'auto',12,'todo') returning id`,
+      [clientId, serviceId, templateId, title, assignee],
+    )).rows[0].id
+  aliceTask = await mk(ids.alice, 'Alice task')
+  // second template to avoid the one-per-month unique index
+  const t2 = (await q(`select id from task_templates where service_id = $1 order by sort_order offset 1 limit 1`, [svc])).rows[0].id
+  bobTask = (await q(
+    `insert into tasks (client_id, service_id, template_id, month, title, assignee_id, source, target)
+     values ($1,$2,$3,'2027-01-01','Bob task',$4,'auto',4) returning id`, [clientId, serviceId, t2, ids.bob])).rows[0].id
+  await q(`insert into metrics (client_id, month, source, key, value) values ($1,'2027-01-01','instagram','followers',100)`, [clientId])
+  await q(`insert into reports (client_id, month) values ($1,'2027-01-01')`, [clientId])
+  await q(`insert into integrations (client_id, provider, token_ciphertext) values ($1,'instagram','secret-cipher')`, [clientId])
+  await q(`insert into inbound_events (source, external_id, payload) values ('papr','p1','{}')`)
+})
+afterAll(async () => { await db.end() })
+
+describe('profiles', () => {
+  it('creates a member profile for a new auth user, ignoring metadata role', async () => {
+    await q(`insert into auth.users (id, email, raw_user_meta_data) values ('00000000-0000-0000-0000-0000000000c9','x@example.test','{"role":"admin"}')`)
+    const r = await q(`select role from profiles where id = '00000000-0000-0000-0000-0000000000c9'`)
+    expect(r.rows[0].role).toBe('member')
+  })
+  it('lets a member read profiles but not change their own role', async () => {
+    await as(ids.alice, async () => {
+      expect((await q(`select id from profiles`)).rowCount).toBeGreaterThan(1)
+      const r = await q(`update profiles set role = 'admin' where id = $1`, [ids.alice])
+      expect(r.rowCount).toBe(0)
+    })
+  })
+})
+
+describe('task visibility', () => {
+  it('member sees only own tasks', async () => {
+    await as(ids.alice, async () => {
+      const r = await q(`select id from tasks`)
+      expect(r.rows.map((x) => x.id)).toEqual([aliceTask])
+    })
+  })
+  it('admin sees all tasks', async () => {
+    await as(ids.admin, async () => {
+      expect((await q(`select id from tasks`)).rowCount).toBe(2)
+    })
+  })
+  it('anon sees nothing', async () => {
+    await as(null, async () => {
+      const e = await denied(`select * from tasks`)
+      expect(e.code).toBe('42501')
+    })
+  })
+  it('inactive member sees no tasks', async () => {
+    await as(ids.gone, async () => {
+      expect((await q(`select id from tasks`)).rowCount).toBe(0)
+      expect((await q(`select id from clients`)).rowCount).toBe(0)
+    })
+  })
+})
+
+describe('member cannot touch another member task', () => {
+  it('update affects zero rows', async () => {
+    await as(ids.alice, async () => {
+      const r = await q(`update tasks set delivered = 99 where id = $1`, [bobTask])
+      expect(r.rowCount).toBe(0)
+    })
+  })
+  it('delete affects zero rows', async () => {
+    await as(ids.alice, async () => {
+      expect((await q(`delete from tasks where id = $1`, [bobTask])).rowCount).toBe(0)
+      expect((await q(`delete from tasks where id = $1`, [aliceTask])).rowCount).toBe(0)
+    })
+  })
+  it('cannot reassign own task to someone else (row leaves visibility)', async () => {
+    await as(ids.alice, async () => {
+      const e = await denied(`update tasks set assignee_id = $1 where id = $2`, [ids.bob, aliceTask])
+      expect(e.code).toBe('42501')
+    })
+  })
+  it('cannot insert a task for another assignee', async () => {
+    await as(ids.alice, async () => {
+      const e = await denied(
+        `insert into tasks (client_id, month, title, assignee_id, source) values ($1,'2027-01-01','x',$2,'manual')`,
+        [clientId, ids.bob])
+      expect(e.code).toBe('42501')
+    })
+  })
+  it('cannot read events or time of another member', async () => {
+    await q(`insert into time_entries (task_id, user_id, date, minutes) values ($1,$2,'2027-01-05',30)`, [bobTask, ids.bob])
+    await as(ids.alice, async () => {
+      expect((await q(`select id from time_entries`)).rowCount).toBe(0)
+      const ev = await q(`select task_id from task_events`)
+      expect(ev.rows.every((r) => r.task_id === aliceTask)).toBe(true)
+    })
+  })
+  it('cannot log time against another member task', async () => {
+    await as(ids.alice, async () => {
+      const e = await denied(
+        `insert into time_entries (task_id, user_id, date, minutes) values ($1,$2,'2027-01-05',10)`, [bobTask, ids.alice])
+      expect(e.code).toBe('42501')
+    })
+  })
+})
+
+describe('member own-task limits', () => {
+  it('can add a manual task for self only', async () => {
+    await as(ids.alice, async () => {
+      await q(`insert into tasks (client_id, month, title, assignee_id, source) values ($1,'2027-01-01','Own manual',$2,'manual')`, [clientId, ids.alice])
+    })
+  })
+  it('cannot insert a pre-approved or auto task', async () => {
+    await as(ids.alice, async () => {
+      const e = await denied(
+        `insert into tasks (client_id, month, title, assignee_id, source, status, approved_at) values ($1,'2027-01-01','x',$2,'manual','done',now())`,
+        [clientId, ids.alice])
+      expect(e.code).toBe('42501')
+    })
+  })
+  it('can move todo -> doing -> review and update delivered', async () => {
+    await as(ids.alice, async () => {
+      await q(`update tasks set status = 'doing', delivered = 3 where id = $1`, [aliceTask])
+      await q(`update tasks set status = 'review', delivered = 12 where id = $1`, [aliceTask])
+      const r = await q(`select status, delivered from tasks where id = $1`, [aliceTask])
+      expect(r.rows[0]).toEqual({ status: 'review', delivered: 12 })
+    })
+  })
+  it('cannot change target, due date, or approval fields', async () => {
+    await as(ids.alice, async () => {
+      for (const set of [`target = 1`, `due_date = '2027-01-01'`, `approved_by = '${ids.alice}'`, `review_note = 'x'`, `title = 'new'`]) {
+        const e = await denied(`update tasks set ${set} where id = $1`, [aliceTask])
+        expect(e.code, set).toBe('42501')
+      }
+    })
+  })
+  it('cannot mark done or skip review', async () => {
+    await as(ids.alice, async () => {
+      expect((await denied(`update tasks set status = 'done', approved_at = now() where id = $1`, [aliceTask])).code).toBe('42501')
+      expect((await denied(`update tasks set status = 'review' where id = $1`, [aliceTask])).code).toBe('42501')
+    })
+  })
+  it('cannot edit a task that is awaiting approval', async () => {
+    await q(`update tasks set status = 'review' where id = $1`, [aliceTask])
+    try {
+      await as(ids.alice, async () => {
+        const e = await denied(`update tasks set status = 'doing' where id = $1`, [aliceTask])
+        expect(e.code).toBe('42501')
+        const e2 = await denied(`update tasks set delivered = 1 where id = $1`, [aliceTask])
+        expect(e2.code).toBe('42501')
+      })
+    } finally {
+      await q(`update tasks set status = 'todo', delivered = 0 where id = $1`, [aliceTask])
+    }
+  })
+})
+
+describe('approvals', () => {
+  async function toReview(id: string) {
+    await q(`update tasks set status = 'review', delivered = 12 where id = $1`, [id])
+  }
+  it('member cannot approve or send back', async () => {
+    await toReview(aliceTask)
+    try {
+      await as(ids.alice, async () => {
+        expect((await denied(`select approve_task($1)`, [aliceTask])).code).toBe('42501')
+        expect((await denied(`select send_back_task($1, 'x')`, [aliceTask])).code).toBe('42501')
+      })
+    } finally { await q(`update tasks set status = 'todo', delivered = 0 where id = $1`, [aliceTask]) }
+  })
+  it('member cannot call approve directly as anon', async () => {
+    await as(null, async () => {
+      expect((await denied(`select approve_task($1)`, [aliceTask])).code).toBe('42501')
+    })
+  })
+  it('admin approves, task becomes done with audit event', async () => {
+    await toReview(aliceTask)
+    await as(ids.admin, async () => {
+      await q(`select approve_task($1)`, [aliceTask])
+      const t = (await q(`select status, approved_by, approved_at from tasks where id = $1`, [aliceTask])).rows[0]
+      expect(t.status).toBe('done')
+      expect(t.approved_by).toBe(ids.admin)
+      expect(t.approved_at).not.toBeNull()
+      const ev = await q(`select action, actor_id from task_events where task_id = $1 and action = 'approved'`, [aliceTask])
+      expect(ev.rows).toEqual([{ action: 'approved', actor_id: ids.admin }])
+    })
+    await q(`update tasks set status = 'todo', approved_by = null, approved_at = null, delivered = 0 where id = $1`, [aliceTask])
+  })
+  it('send back needs a note and returns task to doing', async () => {
+    await toReview(aliceTask)
+    await as(ids.admin, async () => {
+      expect((await denied(`select send_back_task($1, '  ')`, [aliceTask])).code).toBe('P0001')
+      await q(`select send_back_task($1, 'Fix captions')`, [aliceTask])
+      const t = (await q(`select status, review_note from tasks where id = $1`, [aliceTask])).rows[0]
+      expect(t).toEqual({ status: 'doing', review_note: 'Fix captions' })
+      const ev = await q(`select note from task_events where task_id = $1 and action = 'sent_back'`, [aliceTask])
+      expect(ev.rows[0].note).toBe('Fix captions')
+    })
+    await q(`update tasks set status = 'todo', review_note = null, delivered = 0 where id = $1`, [aliceTask])
+  })
+  it('cannot approve a task that is not in review', async () => {
+    await as(ids.admin, async () => {
+      expect((await denied(`select approve_task($1)`, [bobTask])).code).toBe('P0001')
+    })
+  })
+  it('done always requires approval fields (constraint)', async () => {
+    await db.query('begin')
+    const e = await denied(`update tasks set status = 'done' where id = $1`, [bobTask])
+    await db.query('rollback')
+    expect(e.code).toBe('23514')
+  })
+})
+
+describe('audit trail', () => {
+  it('members cannot write or alter task_events', async () => {
+    await as(ids.alice, async () => {
+      expect((await denied(`insert into task_events (task_id, action) values ($1,'forged')`, [aliceTask])).code).toBe('42501')
+      expect((await denied(`delete from task_events`)).code).toBe('42501')
+    })
+    await as(ids.admin, async () => {
+      expect((await denied(`update task_events set action = 'x'`)).code).toBe('42501')
+    })
+  })
+})
+
+describe('config and admin-only tables', () => {
+  it('member reads clients and templates but cannot write them', async () => {
+    await as(ids.alice, async () => {
+      expect((await q(`select id from clients`)).rowCount).toBe(1)
+      expect((await q(`select id from task_templates`)).rowCount).toBeGreaterThan(10)
+      for (const sql of [
+        `insert into clients (name) values ('x')`,
+        `insert into services (key, name, recurring) values ('zz','Z',true)`,
+        `insert into task_templates (service_id, title, monthly_target) values ('${serviceId}','x',1)`,
+      ]) expect((await denied(sql)).code, sql).toBe('42501')
+      const u = await q(`update task_templates set monthly_target = 999`)
+      expect(u.rowCount).toBe(0)
+      const d = await q(`delete from clients`)
+      expect(d.rowCount).toBe(0)
+    })
+  })
+  it('admin can write config', async () => {
+    await as(ids.admin, async () => {
+      await q(`insert into clients (name) values ('Another')`)
+      await q(`update task_templates set monthly_target = 5 where id = $1`, [templateId])
+    })
+  })
+  it('member cannot read metrics, reports, integrations or inbound events', async () => {
+    await as(ids.alice, async () => {
+      expect((await q(`select 1 from metrics`)).rowCount).toBe(0)
+      expect((await q(`select 1 from reports`)).rowCount).toBe(0)
+      expect((await q(`select id from integrations`)).rowCount).toBe(0)
+      expect((await q(`select 1 from inbound_events`)).rowCount).toBe(0)
+    })
+  })
+  it('member cannot write metrics or reports', async () => {
+    await as(ids.alice, async () => {
+      expect((await denied(`insert into metrics (client_id, month, source, key, value) values ($1,'2027-01-01','instagram','reach',1)`, [clientId])).code).toBe('42501')
+      expect((await denied(`insert into reports (client_id, month) values ($1,'2027-02-01')`, [clientId])).code).toBe('42501')
+      expect((await q(`update reports set notes = 'x'`)).rowCount).toBe(0)
+    })
+  })
+  it('admin reads metrics and reports', async () => {
+    await as(ids.admin, async () => {
+      expect((await q(`select 1 from metrics`)).rowCount).toBe(1)
+      expect((await q(`select 1 from reports`)).rowCount).toBe(1)
+    })
+  })
+  it('integration tokens are unreadable even by admin through the browser role', async () => {
+    await as(ids.admin, async () => {
+      expect((await q(`select id, provider, status from integrations`)).rowCount).toBe(1)
+      expect((await denied(`select token_ciphertext from integrations`)).code).toBe('42501')
+      expect((await denied(`select * from integrations`)).code).toBe('42501')
+      expect((await denied(`insert into integrations (client_id, provider) values ($1,'meta_ads')`, [clientId])).code).toBe('42501')
+    })
+  })
+  it('admins read inbound events but cannot write them', async () => {
+    await as(ids.admin, async () => {
+      expect((await q(`select 1 from inbound_events`)).rowCount).toBe(1)
+      expect((await denied(`insert into inbound_events (source, external_id, payload) values ('papr','p2','{}')`)).code).toBe('42501')
+    })
+  })
+})
+
+describe('data integrity', () => {
+  it('one template creates at most one task per client per month', async () => {
+    await db.query('begin')
+    const e = await denied(
+      `insert into tasks (client_id, service_id, template_id, month, title, source) values ($1,$2,$3,'2027-01-01','dup','auto')`,
+      [clientId, serviceId, templateId])
+    await db.query('rollback')
+    expect(e.code).toBe('23505')
+  })
+  it('allows the same template in a different month', async () => {
+    await db.query('begin')
+    await q(`insert into tasks (client_id, service_id, template_id, month, title, source) values ($1,$2,$3,'2027-02-01','feb','auto')`, [clientId, serviceId, templateId])
+    await db.query('rollback')
+  })
+  it('allows only one running timer per user', async () => {
+    await db.query('begin')
+    await q(`insert into time_entries (task_id, user_id, date, started_at) values ($1,$2,'2027-01-05',now())`, [aliceTask, ids.alice])
+    const e = await denied(`insert into time_entries (task_id, user_id, date, started_at) values ($1,$2,'2027-01-05',now())`, [aliceTask, ids.alice])
+    expect(e.code).toBe('23505')
+    await db.query('rollback')
+  })
+  it('seeds 14 services and their templates', async () => {
+    expect((await q(`select count(*)::int n from services`)).rows[0].n).toBe(14)
+    expect((await q(`select count(*)::int n from task_templates`)).rows[0].n).toBe(41)
+    expect((await q(`select count(*)::int n from services where recurring`)).rows[0].n).toBe(5)
+  })
+  it('has RLS enabled on every public table', async () => {
+    const r = await q(`select relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity`)
+    expect(r.rows).toEqual([])
+  })
+})

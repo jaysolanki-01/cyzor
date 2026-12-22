@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+/* CYZOR brand tokens (docs/SPEC.md section 13). */
+:root {
+  --primary: #06705c;
+  --on-primary: #ffffff;
+  --ink: #0b1424;
+  --muted: #4a5568;
+  --surface: #f4f7f6;
+  --card: #ffffff;
+  --line: #dce5e2;
+  --success: #1c6b32;
+  --warning: #8a5300;
+  --danger: #b42323;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary: #2fd3b0;
+    --on-primary: #05231d;
+    --ink: #eef3f7;
+    --muted: #a9b6c6;
+    --surface: #0b1424;
+    --card: #131f33;
+    --line: #27364f;
+    --success: #7bd88f;
+    --warning: #f2bc5e;
+    --danger: #ff8a8a;
+  }
+}
+
+@theme inline {
+  --color-primary: var(--primary);
+  --color-on-primary: var(--on-primary);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-surface: var(--surface);
+  --color-card: var(--card);
+  --color-line: var(--line);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --font-sans: var(--font-lexend), system-ui, sans-serif;
+  --font-heading: var(--font-sora), system-ui, sans-serif;
+  --radius-control: 8px;
+  --radius-card: 12px;
+}
+
+body {
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+}
+h1, h2, h3 {
+  font-family: var(--font-heading);
+  font-weight: 700;
+}
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}

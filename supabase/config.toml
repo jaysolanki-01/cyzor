@@ -1,0 +1,13 @@
+# Minimal local config. Not verified against the Supabase CLI in this environment
+# (no Docker here); run `supabase init` diff-check when you first use it.
+project_id = "cyzor"
+
+[auth]
+site_url = "http://localhost:3000"
+additional_redirect_urls = ["http://localhost:3000/auth/callback"]
+# Invite only: no public sign-up. Mirror this in the hosted project (Auth > Sign In / Providers).
+enable_signup = false
+
+[auth.email]
+enable_signup = false
+enable_confirmations = true
