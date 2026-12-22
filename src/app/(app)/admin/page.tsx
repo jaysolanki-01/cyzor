@@ -8,11 +8,11 @@ import { getSelection } from "@/lib/context";
 import { monthLabel } from "@/lib/dates";
 import { createClient } from "@/lib/supabase/server";
 import {
-  attachService, deleteTemplate, detachService, generateTasks, inviteUser, saveClient, saveOverride, saveService, saveTemplate, updateUser,
+  attachService, deleteTemplate, detachService, generateTasks, inviteUser, reprocessEvent, saveClient, saveOverride, saveService, saveTemplate, updateUser,
 } from "./actions";
 
 export const metadata: Metadata = { title: "Admin" };
-const TABS = [["users", "Users"], ["clients", "Clients"], ["services", "Services"], ["templates", "Templates"]] as const;
+const TABS = [["users", "Users"], ["clients", "Clients"], ["services", "Services"], ["templates", "Templates"], ["events", "Inbound events"]] as const;
 const SOURCES = ["none", "search_console", "instagram", "meta_ads", "google_ads"] as const;
 
 type Profile = { id: string; name: string; role: "admin" | "member"; active: boolean };
@@ -20,6 +20,7 @@ type Svc = { id: string; key: string; name: string; recurring: boolean; metric_s
 type Tpl = { id: string; service_id: string; title: string; monthly_target: number; unit: string; sort_order: number; default_offset_day: number };
 type Client = { id: string; name: string; external_ref: string | null; active: boolean };
 type Link_ = { client_id: string; service_id: string; start_month: string; end_month: string | null };
+type Evt = { id: string; source: string; external_id: string; payload: unknown; processed_at: string | null; error: string | null; created_at: string };
 type Ovr = { client_id: string; template_id: string; target: number };
 
 export default async function AdminPage({ searchParams }: PageProps<"/admin">) {
@@ -31,6 +32,9 @@ export default async function AdminPage({ searchParams }: PageProps<"/admin">) {
   const supabase = await createClient();
   const must = <T,>(r: { data: T | null; error: { message: string } | null }) => { if (r.error) throw new Error(r.error.message); return r.data as T; };
 
+  const events = tab === "events"
+    ? must(await supabase.from("inbound_events").select("id, source, external_id, payload, processed_at, error, created_at").order("created_at", { ascending: false }).limit(100).returns<Evt[]>())
+    : [];
   const [users, services, templates, clients, links, overrides] = await Promise.all([
     supabase.from("profiles").select("id, name, role, active").order("name").returns<Profile[]>().then(must),
     supabase.from("services").select("id, key, name, recurring, metric_source").order("name").returns<Svc[]>().then(must),
@@ -178,6 +182,34 @@ export default async function AdminPage({ searchParams }: PageProps<"/admin">) {
             <ServiceForm />
           </Card>
           <ul className="space-y-3">{services.map((s) => <li key={s.id}><Card><ServiceForm s={s} /></Card></li>)}</ul>
+        </>
+      )}
+
+      {tab === "events" && (
+        <>
+          <p className="mb-4 text-sm text-muted">Events received from PAPR, newest first. Events that need attention stay flagged until reprocessed with no problems.</p>
+          {events.length === 0 ? <EmptyState title="No events yet" hint="Accepted proposals from PAPR appear here." /> : (
+            <ul className="space-y-3">
+              {events.map((e) => (
+                <li key={e.id}>
+                  <Card>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm font-medium">{e.source.toUpperCase()} · {e.external_id}</p>
+                      <span className={`rounded-full border px-3 py-1 text-xs ${e.error ? "border-warning text-warning" : e.processed_at ? "border-success text-success" : "border-line text-muted"}`}>
+                        {e.error ? "Needs attention" : e.processed_at ? "Processed" : "Not processed"}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-muted">Received {new Date(e.created_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST</p>
+                    {e.error && <p className="mt-2 text-sm text-warning">{e.error}</p>}
+                    <details className="mt-2"><summary className="cursor-pointer text-xs text-muted">Payload</summary><pre className="mt-2 overflow-x-auto rounded-control bg-surface p-3 text-xs">{JSON.stringify(e.payload, null, 2)}</pre></details>
+                    {e.source === "papr" && (
+                      <ActionForm action={reprocessEvent} className="mt-3"><input type="hidden" name="id" value={e.id} /><Button type="submit" variant="outline">Reprocess event</Button></ActionForm>
+                    )}
+                  </Card>
+                </li>
+              ))}
+            </ul>
+          )}
         </>
       )}
 

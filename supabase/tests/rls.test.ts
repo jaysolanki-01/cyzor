@@ -468,3 +468,93 @@ describe('reports and metrics', () => {
     })
   })
 })
+
+describe('PAPR handoff', () => {
+  const payload = (over: Record<string, unknown> = {}) => ({
+    event: 'proposal.accepted', proposal_id: 'prop-1', accepted_at: '2027-03-02T10:00:00Z',
+    client: { external_ref: 'ext-100', name: 'Fictional Cafe' },
+    services: [{ key: 'seo', start_month: '2027-03', targets: {} }],
+    ...over,
+  })
+  const run = async (p: ReturnType<typeof payload>) =>
+    (await q(`select process_papr_event($1, $2::jsonb) r`, [p.proposal_id, JSON.stringify(p)])).rows[0].r
+  const counts = async () => (await q(`select
+    (select count(*)::int from clients) clients, (select count(*)::int from client_services) links,
+    (select count(*)::int from tasks) tasks, (select count(*)::int from inbound_events) events`)).rows[0]
+
+  it('creates the client, attaches services and generates tasks', async () => {
+    await q(`update client_services set start_month = start_month where false`)
+    const r = await run(payload({ services: [{ key: 'seo', start_month: '2020-01' }] }))
+    expect(r).toMatchObject({ status: 'processed', client_created: true, services_added: ['seo'], unknown_services: [] })
+    expect(r.tasks_created).toBeGreaterThan(0)
+    const c = (await q(`select name, active from clients where external_ref = 'ext-100'`)).rows
+    expect(c).toEqual([{ name: 'Fictional Cafe', active: true }])
+  })
+  it('a repeated event changes nothing', async () => {
+    const before = await counts()
+    const snapshot = JSON.stringify((await q(`select * from tasks order by id`)).rows)
+    const again = await run(payload({ services: [{ key: 'seo', start_month: '2020-01' }] }))
+    expect(again).toEqual({ status: 'duplicate' })
+    expect(await counts()).toEqual(before)
+    expect(JSON.stringify((await q(`select * from tasks order by id`)).rows)).toBe(snapshot)
+  })
+  it('even a changed payload with the same proposal id is ignored', async () => {
+    const before = await counts()
+    const r = await run(payload({ client: { external_ref: 'ext-999', name: 'Other' }, services: [{ key: 'social', start_month: '2027-03' }] }))
+    expect(r.status).toBe('duplicate')
+    expect(await counts()).toEqual(before)
+  })
+  it('matches clients by external_ref, not by name', async () => {
+    const same = await run(payload({ proposal_id: 'prop-2', client: { external_ref: 'ext-100', name: 'Renamed Cafe' }, services: [{ key: 'seo', start_month: '2020-01' }] }))
+    expect(same).toMatchObject({ status: 'processed', client_created: false, services_added: [] })
+    expect((await q(`select name from clients where external_ref = 'ext-100'`)).rows[0].name).toBe('Fictional Cafe')
+    const other = await run(payload({ proposal_id: 'prop-3', client: { external_ref: 'ext-101', name: 'Fictional Cafe' }, services: [] }))
+    expect(other.client_created).toBe(true)
+    expect((await q(`select count(*)::int n from clients where name = 'Fictional Cafe'`)).rows[0].n).toBe(2)
+  })
+  it('stores unknown service keys and flags them for the admin', async () => {
+    const r = await run(payload({ proposal_id: 'prop-4', client: { external_ref: 'ext-102', name: 'Mixed Co' }, services: [{ key: 'seo', start_month: '2027-03' }, { key: 'hologram', start_month: '2027-03' }] }))
+    expect(r).toMatchObject({ services_added: ['seo'], unknown_services: ['hologram'] })
+    const ev = (await q(`select error, processed_at, payload from inbound_events where external_id = 'prop-4'`)).rows[0]
+    expect(ev.error).toContain('hologram')
+    expect(ev.processed_at).not.toBeNull()
+    expect(JSON.stringify(ev.payload)).toContain('hologram')
+  })
+  it('records received targets as not applied instead of dropping them', async () => {
+    const r = await run(payload({ proposal_id: 'prop-5', client: { external_ref: 'ext-103', name: 'Targets Co' }, services: [{ key: 'seo', start_month: '2027-03', targets: { 'Blog articles': 8 } }] }))
+    expect(r.warnings[0]).toContain('not applied')
+    expect((await q(`select count(*)::int n from client_template_overrides o join clients c on c.id = o.client_id where c.external_ref = 'ext-103'`)).rows[0].n).toBe(0)
+  })
+  it('creates no tasks before a future start month', async () => {
+    const r = await run(payload({ proposal_id: 'prop-6', client: { external_ref: 'ext-104', name: 'Future Co' }, services: [{ key: 'seo', start_month: '2099-01' }] }))
+    expect(r.tasks_created).toBe(0)
+  })
+  it('reprocessing after the service exists attaches it, and a second reprocess changes nothing', async () => {
+    await q(`insert into services (key, name, recurring) values ('hologram', 'Hologram', true)`)
+    const ev = (await q(`select id from inbound_events where external_id = 'prop-4'`)).rows[0].id
+    await as(ids.admin, async () => {
+      const r1 = (await q(`select reprocess_papr_event($1) r`, [ev])).rows[0].r
+      expect(r1.services_added).toEqual(['hologram'])
+      const r2 = (await q(`select reprocess_papr_event($1) r`, [ev])).rows[0].r
+      expect(r2).toMatchObject({ services_added: [], tasks_created: 0 })
+      expect((await q(`select error from inbound_events where id = $1`, [ev])).rows[0].error).toBeNull()
+    })
+  })
+  it('only the service role can process events; only admins can reprocess', async () => {
+    await as(ids.admin, async () => {
+      expect((await denied(`select process_papr_event('x', '{}'::jsonb)`)).code).toBe('42501')
+    })
+    const ev = (await q(`select id from inbound_events limit 1`)).rows[0].id
+    await as(ids.alice, async () => {
+      expect((await denied(`select reprocess_papr_event($1)`, [ev])).code).toBe('42501')
+    })
+  })
+  it('rejects a payload without a client reference and leaves no trace', async () => {
+    const before = await counts()
+    await db.query('begin')
+    const e = await denied(`select process_papr_event('bad-1', '{"client":{"name":"No Ref"},"services":[]}'::jsonb)`)
+    await db.query('rollback')
+    expect(e.code).toBe('P0001')
+    expect(await counts()).toEqual(before)
+  })
+})

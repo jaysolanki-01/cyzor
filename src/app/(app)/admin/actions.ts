@@ -134,3 +134,16 @@ export async function deleteTemplate(_p: ActionState, form: FormData): Promise<A
   if (error) return fail(dbError(error));
   return done("Template deleted. Existing tasks stay.");
 }
+
+// ---- Inbound events ----
+export async function reprocessEvent(_p: ActionState, form: FormData): Promise<ActionState> {
+  await requireAdmin();
+  const p = parseForm(z.object({ id: uuid }), form);
+  if ("error" in p) return fail(p.error);
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("reprocess_papr_event", { p_id: p.data.id });
+  if (error) return fail(dbError(error));
+  const r = data as { services_added: string[]; unknown_services: string[]; tasks_created: number };
+  const left = r.unknown_services.length ? ` Still unknown: ${r.unknown_services.join(", ")}.` : "";
+  return done(`Reprocessed. Added ${r.services_added.length} service(s), ${r.tasks_created} new task(s).${left}`);
+}

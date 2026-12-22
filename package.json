@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:db": "./scripts/test-db-up.sh && vitest run --config vitest.db.config.ts",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "papr:test": "tsx --env-file=.env.local scripts/send-papr-test-event.ts"
   },
   "dependencies": {
     "@react-pdf/renderer": "^4.9.2",

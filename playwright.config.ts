@@ -15,6 +15,8 @@ export default defineConfig({
     env: {
       NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:9", // unreachable on purpose: signed-out paths only
       NEXT_PUBLIC_SUPABASE_ANON_KEY: "e2e-placeholder",
+      PAPR_WEBHOOK_SECRET: "e2e-webhook-secret-not-real",
+      CRON_SECRET: "e2e-cron-secret-not-real",
     },
   },
 });
