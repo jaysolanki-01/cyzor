@@ -28,3 +28,10 @@ test("webhook and cron paths are not behind the login redirect", async ({ reques
   const res = await request.get("/api/cron/none", { maxRedirects: 0 });
   expect(res.status()).toBe(404);
 });
+
+test("cron endpoint rejects calls without the secret", async ({ request }) => {
+  const res = await request.get("/api/cron/generate-tasks", { maxRedirects: 0 });
+  expect(res.status()).toBe(401);
+  const bad = await request.get("/api/cron/generate-tasks", { headers: { authorization: "Bearer wrong" }, maxRedirects: 0 });
+  expect(bad.status()).toBe(401);
+});

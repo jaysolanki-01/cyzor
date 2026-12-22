@@ -368,3 +368,80 @@ describe('data integrity', () => {
     expect(r.rows).toEqual([])
   })
 })
+
+describe('task generation', () => {
+  let gc: string
+  beforeAll(async () => {
+    gc = (await q(`insert into clients (name) values ('Gen Client') returning id`)).rows[0].id
+    const seo = (await q(`select id from services where key = 'seo'`)).rows[0].id
+    const web = (await q(`select id from services where key = 'website'`)).rows[0].id
+    await q(`insert into client_services (client_id, service_id, start_month) values ($1,$2,'2027-03-01'),($1,$3,'2027-03-01')`, [gc, seo, web])
+  })
+  const count = async (month: string) =>
+    (await q(`select count(*)::int n from tasks where client_id = $1 and month = $2`, [gc, month])).rows[0].n
+  const gen = async (month: string) => (await q(`select generate_tasks($1, $2) n`, [gc, month])).rows[0].n
+
+  it('creates recurring and one-off tasks in the start month', async () => {
+    expect(await gen('2027-03-01')).toBe(5 + 4)
+    expect(await count('2027-03-01')).toBe(9)
+  })
+  it('generating twice creates no duplicates', async () => {
+    expect(await gen('2027-03-01')).toBe(0)
+    expect(await gen('2027-03-15')).toBe(0) // any day in the month maps to the same month
+    expect(await count('2027-03-01')).toBe(9)
+  })
+  it('creates only recurring tasks in later months, and none before start', async () => {
+    expect(await gen('2027-04-01')).toBe(5)
+    expect(await gen('2027-04-01')).toBe(0)
+    expect(await gen('2027-02-01')).toBe(0)
+  })
+  it('respects end_month', async () => {
+    await q(`update client_services set end_month = '2027-04-01' where client_id = $1`, [gc])
+    expect(await gen('2027-05-01')).toBe(0)
+  })
+  it('uses client overrides for the target and clamps due dates to month end', async () => {
+    const tpl = (await q(`select id from task_templates where title = 'Blog articles'`)).rows[0].id
+    await q(`insert into client_template_overrides (client_id, template_id, target) values ($1,$2,9)`, [gc, tpl])
+    await q(`update task_templates set default_offset_day = 30 where id = $1`, [tpl])
+    await q(`update client_services set end_month = null where client_id = $1`, [gc])
+    await gen('2027-02-01') // before start: nothing
+    await q(`update client_services set start_month = '2027-02-01' where client_id = $1`, [gc])
+    await q(`delete from tasks where client_id = $1 and month = '2027-02-01'`, [gc])
+    await gen('2027-02-01')
+    const r = (await q(`select target, due_date::text from tasks where client_id = $1 and month = '2027-02-01' and title = 'Blog articles'`, [gc])).rows[0]
+    expect(r).toEqual({ target: 9, due_date: '2027-02-28' })
+    await q(`update task_templates set default_offset_day = 27 where id = $1`, [tpl])
+  })
+  it('skips inactive clients when generating for all', async () => {
+    await q(`update clients set active = false where id = $1`, [gc])
+    await q(`delete from tasks where client_id = $1 and month = '2027-06-01'`, [gc])
+    expect((await q(`select generate_tasks(null, '2027-06-01') n`)).rows[0].n).toBe(0)
+    await q(`update clients set active = true where id = $1`, [gc])
+  })
+  it('is admin only for signed-in users', async () => {
+    await as(ids.alice, async () => {
+      expect((await denied(`select generate_tasks($1, '2027-07-01')`, [gc])).code).toBe('42501')
+    })
+    await as(ids.admin, async () => {
+      await q(`select generate_tasks($1, '2027-07-01')`, [gc])
+    })
+  })
+})
+
+describe('timers', () => {
+  it('starts, rejects a second timer, and stops with minutes', async () => {
+    await as(ids.alice, async () => {
+      await q(`select start_timer($1)`, [aliceTask])
+      expect((await denied(`select start_timer($1)`, [aliceTask])).code).toBe('23505')
+      await q(`update time_entries set started_at = now() - interval '45 minutes' where user_id = $1 and ended_at is null`, [ids.alice])
+      const m = (await q(`select stop_timer() m`)).rows[0].m
+      expect(m).toBe(45)
+      expect((await denied(`select stop_timer()`)).code).toBe('P0001')
+    })
+  })
+  it('cannot start a timer on another member task', async () => {
+    await as(ids.alice, async () => {
+      expect((await denied(`select start_timer($1)`, [bobTask])).code).toBe('42501')
+    })
+  })
+})
