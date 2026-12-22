@@ -47,3 +47,18 @@ test("Google connect endpoints require sign-in", async ({ request }) => {
     expect([302, 307, 401, 403]).toContain(res.status());
   }
 });
+
+test("health endpoint is public and reports an unreachable database as 503 without details", async ({ request }) => {
+  const res = await request.get("/api/health", { maxRedirects: 0 });
+  expect(res.status()).toBe(503);
+  expect(await res.json()).toEqual({ ok: false, db: false });
+});
+
+test("pages send security headers", async ({ request }) => {
+  const res = await request.get("/login");
+  const h = res.headers();
+  expect(h["x-content-type-options"]).toBe("nosniff");
+  expect(h["x-frame-options"]).toBe("DENY");
+  expect(h["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+  expect(h["strict-transport-security"]).toContain("max-age");
+});

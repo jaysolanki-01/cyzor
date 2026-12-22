@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-const PUBLIC_PREFIXES = ["/login", "/auth", "/api/webhooks", "/api/cron"];
+const PUBLIC_PREFIXES = ["/login", "/auth", "/api/webhooks", "/api/cron", "/api/health"];
 
 /** Refresh the session cookie and send signed-out visitors to /login. */
 export async function updateSession(request: NextRequest) {
