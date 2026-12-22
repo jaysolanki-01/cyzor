@@ -445,3 +445,26 @@ describe('timers', () => {
     })
   })
 })
+
+describe('reports and metrics', () => {
+  it('an approved report must carry a snapshot, hash and approval time', async () => {
+    await db.query('begin')
+    const e = await denied(`insert into reports (client_id, month, status) values ($1,'2027-08-01','approved')`, [clientId])
+    await db.query('rollback')
+    expect(e.code).toBe('23514')
+  })
+  it('admin can approve with a snapshot; one report per client and month', async () => {
+    await as(ids.admin, async () => {
+      await q(`update reports set status='approved', snapshot='{"version":1}', snapshot_hash='abc', approved_by=$1, approved_at=now() where client_id=$2 and month='2027-01-01'`, [ids.admin, clientId])
+      expect((await denied(`insert into reports (client_id, month) values ($1,'2027-01-01')`, [clientId])).code).toBe('23505')
+    })
+  })
+  it('metrics are unique per client, month, source and key; blank source none is rejected', async () => {
+    await as(ids.admin, async () => {
+      expect((await denied(`insert into metrics (client_id, month, source, key, value) values ($1,'2027-01-01','instagram','followers',5)`, [clientId])).code).toBe('23505')
+      expect((await denied(`insert into metrics (client_id, month, source, key, value) values ($1,'2027-01-01','none','x',5)`, [clientId])).code).toBe('23514')
+      await q(`insert into metrics (client_id, month, source, key, value) values ($1,'2027-01-01','instagram','followers',7) on conflict (client_id, month, source, key) do update set value = excluded.value`, [clientId])
+      expect(Number((await q(`select value from metrics where client_id=$1 and source='instagram' and key='followers'`, [clientId])).rows[0].value)).toBe(7)
+    })
+  })
+})

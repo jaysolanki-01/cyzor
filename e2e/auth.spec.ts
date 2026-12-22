@@ -35,3 +35,8 @@ test("cron endpoint rejects calls without the secret", async ({ request }) => {
   const bad = await request.get("/api/cron/generate-tasks", { headers: { authorization: "Bearer wrong" }, maxRedirects: 0 });
   expect(bad.status()).toBe(401);
 });
+
+test("report PDF endpoint is not reachable signed out", async ({ request }) => {
+  const res = await request.get("/api/reports/pdf?mode=draft", { maxRedirects: 0 });
+  expect([302, 307, 401]).toContain(res.status());
+});
