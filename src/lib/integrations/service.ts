@@ -46,8 +46,10 @@ export async function markStatus(clientId: string, provider: Source, status: "co
 }
 
 export async function disconnect(clientId: string, provider: Source) {
-  const found = await getRefreshToken(clientId, provider);
-  if (found) await getAdapter(provider).disconnect(found.refreshToken).catch(() => undefined); // best effort
+  // Revoking at the provider is best effort. A token that cannot be decrypted (lost or rotated
+  // key) must not stop the admin from clearing the connection, so decryption errors are tolerated.
+  const token = await getRefreshToken(clientId, provider).then((f) => f?.refreshToken ?? null, () => null);
+  if (token) await getAdapter(provider).disconnect(token).catch(() => undefined);
   const { error } = await createAdminClient().from("integrations")
     .update({ token_ciphertext: null, key_id: null, external_account_id: null, status: "disconnected" })
     .eq("client_id", clientId).eq("provider", provider);

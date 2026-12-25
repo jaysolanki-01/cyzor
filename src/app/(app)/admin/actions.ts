@@ -1,7 +1,7 @@
 "use server";
 
 import { z } from "zod";
-import { done, dbError, fail, parseForm, type ActionState } from "@/lib/actions";
+import { done, dbError, fail, intField, parseForm, type ActionState } from "@/lib/actions";
 import { requireAdmin } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { disconnect, getRefreshToken, setProperty } from "@/lib/integrations/service";
@@ -80,7 +80,7 @@ export async function detachService(_p: ActionState, form: FormData): Promise<Ac
 
 export async function saveOverride(_p: ActionState, form: FormData): Promise<ActionState> {
   await requireAdmin();
-  const p = parseForm(z.object({ client_id: uuid, template_id: uuid, target: z.union([z.coerce.number().int().min(0).max(100000), z.literal("")]) }), form);
+  const p = parseForm(z.object({ client_id: uuid, template_id: uuid, target: z.union([z.literal(""), intField(0, 100000)]) }), form);
   if ("error" in p) return fail(p.error);
   const supabase = await createClient();
   const { error } = p.data.target === ""
@@ -118,8 +118,8 @@ export async function saveTemplate(_p: ActionState, form: FormData): Promise<Act
   await requireAdmin();
   const p = parseForm(z.object({
     id: optional(z.string()), service_id: uuid, title: z.string().trim().min(1).max(200),
-    monthly_target: z.coerce.number().int().min(0).max(100000), unit: z.string().trim().min(1).max(30),
-    sort_order: z.coerce.number().int().min(0).max(1000).default(0), default_offset_day: z.coerce.number().int().min(0).max(30).default(0),
+    monthly_target: intField(0, 100000), unit: z.string().trim().min(1).max(30),
+    sort_order: intField(0, 1000, 0), default_offset_day: intField(0, 30, 0),
   }), form);
   if ("error" in p) return fail(p.error);
   const supabase = await createClient();

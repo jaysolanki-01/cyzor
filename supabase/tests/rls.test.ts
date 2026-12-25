@@ -590,3 +590,64 @@ describe('synced metrics', () => {
     })
   })
 })
+
+describe('review fixes: database', () => {
+  it('deleting a template keeps its generated tasks', async () => {
+    const c = (await q(`insert into clients (name) values ('Delete Tpl Client') returning id`)).rows[0].id
+    const svc = (await q(`select id from services where key = 'd2c'`)).rows[0].id
+    await q(`insert into client_services (client_id, service_id, start_month) values ($1,$2,'2027-03-01')`, [c, svc])
+    await q(`select generate_tasks($1, '2027-03-01')`, [c])
+    const tpl = (await q(`select id from task_templates where service_id = $1 and title = 'Retention messages'`, [svc])).rows[0].id
+    await as(ids.admin, async () => {
+      await q(`delete from task_templates where id = $1`, [tpl])
+      const t = (await q(`select source, template_id from tasks where client_id = $1 and title = 'Retention messages'`, [c])).rows
+      expect(t).toEqual([{ source: 'auto', template_id: null }])
+    })
+  })
+
+  describe('one-off services', () => {
+    let c: string
+    beforeAll(async () => {
+      c = (await q(`insert into clients (name) values ('One Off Client') returning id`)).rows[0].id
+      const svc = (await q(`select id from services where key = 'crm'`)).rows[0].id
+      await q(`insert into client_services (client_id, service_id, start_month) values ($1,$2,'2027-03-01')`, [c, svc])
+    })
+    const gen = async (m: string) => (await q(`select generate_tasks($1, $2) n`, [c, m])).rows[0].n
+    it('are not created before their start month', async () => { expect(await gen('2027-02-01')).toBe(0) })
+    it('are created the first time generation runs after a missed start month, in that month', async () => {
+      expect(await gen('2027-05-01')).toBe(2)
+      expect((await q(`select distinct month::text m from tasks where client_id = $1`, [c])).rows).toEqual([{ m: '2027-05-01' }])
+    })
+    it('are never created a second time, in any month', async () => {
+      expect(await gen('2027-05-01')).toBe(0)
+      expect(await gen('2027-06-01')).toBe(0)
+      expect(await gen('2027-03-01')).toBe(0)
+      expect((await q(`select count(*)::int n from tasks where client_id = $1`, [c])).rows[0].n).toBe(2)
+    })
+  })
+
+  describe('PAPR renewals', () => {
+    const ev = (id: string, start: string) => JSON.stringify({
+      event: 'proposal.accepted', proposal_id: id, accepted_at: '2027-03-02T10:00:00Z',
+      client: { external_ref: 'renew-1', name: 'Renew Co' }, services: [{ key: 'seo', start_month: start }],
+    })
+    const run = async (id: string, start: string) => (await q(`select process_papr_event($1, $2::jsonb) r`, [id, ev(id, start)])).rows[0].r
+    it('same start month again is quiet', async () => {
+      await run('rn-1', '2099-03')
+      const r = await run('rn-2', '2099-03')
+      expect(r).toMatchObject({ services_added: [], warnings: [] })
+    })
+    it('a different start month is reported, not applied, and flagged for the admin', async () => {
+      const r = await run('rn-3', '2099-07')
+      expect(r.services_added).toEqual([])
+      expect(r.warnings[0]).toMatch(/already attached \(from 2099-03\).*2099-07 was not applied/)
+      expect((await q(`select to_char(start_month,'YYYY-MM') s from client_services cs join clients c on c.id = cs.client_id where c.external_ref = 'renew-1'`)).rows[0].s).toBe('2099-03')
+      expect((await q(`select error from inbound_events where external_id = 'rn-3'`)).rows[0].error).toContain('already attached')
+    })
+    it('an ended service is reported', async () => {
+      await q(`update client_services set end_month = '2099-05-01' where client_id = (select id from clients where external_ref = 'renew-1')`)
+      const r = await run('rn-4', '2099-03')
+      expect(r.warnings[0]).toContain('ended 2099-05')
+    })
+  })
+})

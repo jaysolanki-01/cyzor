@@ -28,3 +28,24 @@ describe("token encryption", () => {
     expect(() => encrypt("x", Buffer.from("short").toString("base64"))).toThrow(/32 bytes/);
   });
 });
+
+describe("key rotation", () => {
+  const oldKey = randomBytes(32).toString("base64");
+  const newKey = randomBytes(32).toString("base64");
+  const env = (o: Record<string, string>) => o as unknown as NodeJS.ProcessEnv;
+  it("decrypts old values with the previous key while new values use the new id", () => {
+    const stored = encrypt("refresh-1", oldKey, "k1");
+    const rotated = env({ INTEGRATION_ENC_KEY: newKey, INTEGRATION_ENC_KEY_ID: "k2", INTEGRATION_ENC_KEY_K1: oldKey });
+    expect(decrypt(stored, undefined, rotated)).toBe("refresh-1");
+    const fresh = encrypt("refresh-2", newKey, "k2");
+    expect(keyIdOf(fresh)).toBe("k2");
+    expect(decrypt(fresh, undefined, rotated)).toBe("refresh-2");
+  });
+  it("names the missing key id instead of a generic failure", () => {
+    const stored = encrypt("x", oldKey, "k1");
+    expect(() => decrypt(stored, undefined, env({ INTEGRATION_ENC_KEY: newKey, INTEGRATION_ENC_KEY_ID: "k2" }))).toThrow('No key is configured for key id "k1"');
+  });
+  it("uses the current key when the id matches", () => {
+    expect(decrypt(encrypt("y", newKey, "k1"), undefined, env({ INTEGRATION_ENC_KEY: newKey }))).toBe("y");
+  });
+});

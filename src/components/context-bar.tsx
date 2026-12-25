@@ -30,10 +30,10 @@ export function ContextBar({ clients, services }: { clients: ClientRow[]; servic
           {clients.length === 0 && <option>No clients</option>}
           {clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
-        <button type="button" className={field} aria-label="Previous month" onClick={() => go({ month: addMonths(month, -1) })}>Prev</button>
+        <button type="button" className={field} aria-label="Show previous month" onClick={() => go({ month: addMonths(month, -1) })}>Show previous</button>
         <label className="sr-only" htmlFor="month">Month</label>
         <input id="month" type="month" className={field} value={month} onChange={(e) => isMonth(e.target.value) && go({ month: e.target.value })} aria-label={`Month, ${monthLabel(month)}`} />
-        <button type="button" className={field} aria-label="Next month" onClick={() => go({ month: addMonths(month, 1) })}>Next</button>
+        <button type="button" className={field} aria-label="Show next month" onClick={() => go({ month: addMonths(month, 1) })}>Show next</button>
       </div>
       {chips.length > 0 && (
         <ul className="flex flex-wrap gap-2" aria-label="Services">

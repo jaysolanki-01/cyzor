@@ -9,6 +9,7 @@
  *
  * Reads PAPR_WEBHOOK_SECRET from the environment (use --env-file=.env.local). Test data only.
  */
+import { currentMonthIST } from "../src/lib/dates";
 import { sign } from "../src/lib/hmac";
 
 const args = process.argv.slice(2);
@@ -24,7 +25,7 @@ if (!secret) {
   process.exit(1);
 }
 const url = opt("url", "http://localhost:3000") + "/api/webhooks/papr";
-const month = opt("start-month", new Date().toISOString().slice(0, 7));
+const month = opt("start-month", currentMonthIST());
 const payload = {
   event: "proposal.accepted",
   proposal_id: opt("proposal-id", `test-${Date.now()}`),

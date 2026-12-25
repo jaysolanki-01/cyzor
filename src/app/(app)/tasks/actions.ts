@@ -1,13 +1,13 @@
 "use server";
 
 import { z } from "zod";
-import { done, dbError, fail, parseForm, type ActionState } from "@/lib/actions";
+import { done, dbError, fail, intField, parseForm, type ActionState } from "@/lib/actions";
 import { requireAdmin, requireUser } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
 
 const uuid = z.uuid();
 
-const deliveredSchema = z.object({ task_id: uuid, delivered: z.coerce.number().int().min(0).max(100000) });
+const deliveredSchema = z.object({ task_id: uuid, delivered: intField(0, 100000) });
 export async function setDelivered(_p: ActionState, form: FormData): Promise<ActionState> {
   await requireUser();
   const p = parseForm(deliveredSchema, form);
@@ -45,7 +45,7 @@ export async function assignTask(_p: ActionState, form: FormData): Promise<Actio
 
 const editSchema = z.object({
   task_id: uuid,
-  target: z.coerce.number().int().min(0).max(100000),
+  target: intField(0, 100000),
   due_date: z.union([z.iso.date(), z.literal("")]),
   priority: z.enum(["low", "normal", "high"]),
 });
@@ -67,7 +67,7 @@ const manualSchema = z.object({
   title: z.string().trim().min(1).max(200),
   service_id: z.union([uuid, z.literal("")]),
   assignee_id: z.union([uuid, z.literal("")]),
-  target: z.coerce.number().int().min(1).max(100000).default(1),
+  target: intField(1, 100000, 1),
   unit: z.string().trim().max(30).default("task"),
   due_date: z.union([z.iso.date(), z.literal("")]),
   priority: z.enum(["low", "normal", "high"]).default("normal"),

@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { shouldLeaveLogin } from "@/lib/supabase/login-redirect";
 
 const PUBLIC_PREFIXES = ["/login", "/auth", "/api/webhooks", "/api/cron", "/api/health"];
 
@@ -30,7 +31,7 @@ export async function updateSession(request: NextRequest) {
     to.search = "";
     return NextResponse.redirect(to);
   }
-  if (data.user && path === "/login") {
+  if (shouldLeaveLogin(Boolean(data.user), path, request.nextUrl.searchParams)) {
     const to = request.nextUrl.clone();
     to.pathname = "/dashboard";
     return NextResponse.redirect(to);

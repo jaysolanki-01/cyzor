@@ -20,6 +20,11 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
         <h1 className="mb-1 text-xl">Sign in</h1>
         <p className="mb-6 text-sm text-muted">Access is by invitation. We email you a link.</p>
         <LoginForm notice={key ? NOTICES[key] : undefined} />
+        {key === "inactive" && (
+          <form action="/auth/signout" method="post" className="mt-4">
+            <button className="min-h-10 rounded-control border border-line px-4 text-sm hover:bg-surface">Sign out</button>
+          </form>
+        )}
       </Card>
     </main>
   );
